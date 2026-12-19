@@ -8,8 +8,8 @@ use crate::protos::generated_proto::subscribe::SubscribeResponse;
 use crate::providers::PROVIDERS;
 use crate::state::{
     get_action_menu_query, get_async_after, get_current_prefix, get_current_set, get_error,
-    get_prefix_provider, get_provider, is_actions_menu, is_connected, is_connecting, is_dmenu,
-    is_emergency, is_index, is_service, set_async_after, set_current_prefix, set_error,
+    get_prefix_provider, get_provider, get_query, is_actions_menu, is_connected, is_connecting,
+    is_dmenu, is_emergency, is_index, is_service, set_async_after, set_current_prefix, set_error,
     set_global_provider_actions, set_global_provider_state, set_is_connected, set_is_connecting,
     set_is_emergency, set_is_visible, set_prefix_provider, set_provider, set_query,
 };
@@ -35,6 +35,25 @@ use std::{env, thread};
 static CONN: Mutex<Option<UnixStream>> = Mutex::new(None);
 static MENUCONN: Mutex<Option<UnixStream>> = Mutex::new(None);
 static BLUETOOTHCONN: Mutex<Option<UnixStream>> = Mutex::new(None);
+
+struct PinMoveState {
+    identifier: String,
+    action: String,
+    remaining: i32,
+}
+
+impl PinMoveState {
+    fn next_request(&mut self) -> Option<(String, String)> {
+        if self.remaining <= 0 {
+            return None;
+        }
+
+        self.remaining -= 1;
+        Some((self.identifier.clone(), self.action.clone()))
+    }
+}
+
+static PIN_MOVE: Mutex<Option<PinMoveState>> = Mutex::new(None);
 
 pub fn input_changed(text: &str) {
     set_current_prefix(String::new());
@@ -395,36 +414,42 @@ fn listen_loop() -> Result<(), Box<dyn std::error::Error>> {
                 set_global_provider_state(resp);
             }
             2 => {
-                glib::idle_add_once(move || match get_async_after() {
-                    Some(AfterAction::AsyncReload) => {
-                        with_window(|w| {
-                            if is_actions_menu() {
-                                reset_actions_menu();
+                if !handle_pin_move_finished() {
+                    glib::idle_add_once(move || match get_async_after() {
+                        Some(AfterAction::AsyncReload) => {
+                            with_window(|w| {
+                                if is_actions_menu() {
+                                    reset_actions_menu();
 
-                                set_input_text(
-                                    format!("{}{}", get_current_prefix(), get_action_menu_query(),)
+                                    set_input_text(
+                                        format!(
+                                            "{}{}",
+                                            get_current_prefix(),
+                                            get_action_menu_query(),
+                                        )
                                         .trim(),
-                                );
-                            } else if let Some(input) = &w.input {
-                                set_input_text(&input.text());
-                            }
-                        });
+                                    );
+                                } else if let Some(input) = &w.input {
+                                    set_input_text(&input.text());
+                                }
+                            });
 
-                        set_async_after(None);
-                    }
-                    Some(AfterAction::AsyncClearReload) => {
-                        reset_actions_menu();
-
-                        if !get_current_prefix().is_empty() {
-                            set_input_text(&get_current_prefix());
-                        } else {
-                            set_input_text("");
+                            set_async_after(None);
                         }
+                        Some(AfterAction::AsyncClearReload) => {
+                            reset_actions_menu();
 
-                        set_async_after(None);
-                    }
-                    _ => (),
-                });
+                            if !get_current_prefix().is_empty() {
+                                set_input_text(&get_current_prefix());
+                            } else {
+                                set_input_text("");
+                            }
+
+                            set_async_after(None);
+                        }
+                        _ => (),
+                    });
+                }
             }
             _ => {
                 let length = u32::from_be_bytes(header[1..].try_into().unwrap());
@@ -651,6 +676,7 @@ fn handle_emergency() {
 }
 
 fn handle_disconnect() {
+    *PIN_MOVE.lock().unwrap() = None;
     set_is_connected(false);
 
     thread::spawn(|| {
@@ -658,6 +684,184 @@ fn handle_disconnect() {
             println!("{err}");
         }
     });
+}
+
+pub fn reorder_pinned(source: &str, target: &str) {
+    if !get_query().is_empty() {
+        return;
+    }
+
+    let pinned: Vec<String> = with_window(|w| {
+        w.items
+            .iter()
+            .flatten()
+            .map(Object::downcast::<QueryResponseObject>)
+            .filter_map(Result::ok)
+            .filter_map(|obj| {
+                let response = obj.response();
+                let item = response.item.into_option()?;
+
+                if item.provider != "desktopapplications"
+                    || !item.state.iter().any(|s| s == "pinned")
+                {
+                    return None;
+                }
+
+                Some(item.identifier)
+            })
+            .collect()
+    });
+
+    let Some(source_idx) = pinned.iter().position(|id| id == source) else {
+        return;
+    };
+    let Some(target_idx) = pinned.iter().position(|id| id == target) else {
+        return;
+    };
+
+    let Some((action, steps)) = pin_move_direction(source_idx, target_idx) else {
+        return;
+    };
+
+    {
+        let mut state = PIN_MOVE.lock().unwrap();
+
+        if state.is_some() {
+            return;
+        }
+
+        *state = Some(PinMoveState {
+            identifier: source.to_string(),
+            action: action.to_string(),
+            remaining: steps,
+        });
+    }
+
+    send_next_pin_move();
+}
+
+fn pin_move_direction(source_idx: usize, target_idx: usize) -> Option<(&'static str, i32)> {
+    match target_idx.cmp(&source_idx) {
+        Ordering::Equal => None,
+        Ordering::Greater => Some(("pindown", (target_idx - source_idx) as i32)),
+        Ordering::Less => Some(("pinup", (source_idx - target_idx) as i32)),
+    }
+}
+
+fn send_next_pin_move() {
+    let next = {
+        let mut state = PIN_MOVE.lock().unwrap();
+
+        state.as_mut().and_then(PinMoveState::next_request)
+    };
+
+    if let Some((identifier, action)) = next {
+        if !send_pin_move_request(&identifier, &action) {
+            *PIN_MOVE.lock().unwrap() = None;
+        }
+    }
+}
+
+fn handle_pin_move_finished() -> bool {
+    let next = {
+        let mut state = PIN_MOVE.lock().unwrap();
+        let Some(pin_move) = state.as_mut() else {
+            return false;
+        };
+
+        let next = pin_move.next_request();
+
+        if next.is_none() {
+            *state = None;
+        }
+
+        next
+    };
+
+    if let Some((identifier, action)) = next {
+        if !send_pin_move_request(&identifier, &action) {
+            *PIN_MOVE.lock().unwrap() = None;
+        }
+    } else {
+        glib::idle_add_once(|| {
+            let text = with_window(|w| {
+                w.input
+                    .as_ref()
+                    .map(|input| input.text())
+                    .unwrap_or_default()
+            });
+            set_input_text(&text);
+        });
+    }
+
+    true
+}
+
+fn send_pin_move_request(identifier: &str, action: &str) -> bool {
+    let mut req = ActivateRequest::new();
+    req.action = action.to_string();
+    req.provider = "desktopapplications".to_string();
+    req.identifier = identifier.to_string();
+
+    let mut buffer = vec![1, 0];
+    let length = req.compute_size() as u32;
+    buffer.extend_from_slice(&length.to_be_bytes());
+    req.write_to_vec(&mut buffer).unwrap();
+
+    let mut conn_guard = CONN.lock().unwrap();
+
+    if let Some(conn) = conn_guard.as_mut() {
+        match conn.write_all(&buffer) {
+            Err(e) => {
+                eprintln!("send pin move socket error: {e}");
+                drop(conn_guard);
+                handle_disconnect();
+                return false;
+            }
+            _ => return true,
+        }
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_move_direction_moves_down() {
+        assert_eq!(pin_move_direction(0, 2), Some(("pindown", 2)));
+    }
+
+    #[test]
+    fn pin_move_direction_moves_up() {
+        assert_eq!(pin_move_direction(3, 1), Some(("pinup", 2)));
+    }
+
+    #[test]
+    fn pin_move_direction_ignores_same_index() {
+        assert_eq!(pin_move_direction(1, 1), None);
+    }
+
+    #[test]
+    fn pin_move_state_yields_one_request_per_step() {
+        let mut state = PinMoveState {
+            identifier: "firefox.desktop".to_string(),
+            action: "pindown".to_string(),
+            remaining: 2,
+        };
+
+        assert_eq!(
+            state.next_request(),
+            Some(("firefox.desktop".to_string(), "pindown".to_string()))
+        );
+        assert_eq!(
+            state.next_request(),
+            Some(("firefox.desktop".to_string(), "pindown".to_string()))
+        );
+        assert_eq!(state.next_request(), None);
+    }
 }
 
 pub fn set_state(provider: &str, action: &str) {

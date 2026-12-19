@@ -1,14 +1,15 @@
 use crate::config::get_config;
 use crate::protos::generated_proto::query::query_response::Item;
 use crate::providers::PROVIDERS;
-use crate::state::{get_dmenu_current, is_grid, is_hide_qa, set_error};
+use crate::state::{get_dmenu_current, get_query, is_grid, is_hide_qa, set_error};
 use crate::theme::{Theme, with_themes};
 use crate::ui::window::{quit, with_window};
 use gtk4::gdk::ContentProvider;
 use gtk4::gio::File;
 use gtk4::gio::prelude::FileExt;
+use gtk4::glib::prelude::ToValue;
 use gtk4::prelude::{ListItemExt, WidgetExt};
-use gtk4::{Box, Builder, DragSource, Label, ListItem, glib};
+use gtk4::{Box, Builder, DragSource, DropTarget, Label, ListItem, gdk, glib};
 use std::path::Path;
 
 pub fn create_item(list_item: &ListItem, item: &Item, theme: &Theme) {
@@ -68,6 +69,14 @@ pub fn create_item(list_item: &ListItem, item: &Item, theme: &Theme) {
         itembox.add_controller(create_drag_source(&item.text));
     }
 
+    if item.provider == "desktopapplications"
+        && item.state.iter().any(|s| s == "pinned")
+        && get_query().is_empty()
+    {
+        itembox.add_controller(create_pin_drag_source(&item.identifier));
+        itembox.add_controller(create_pin_drop_target(&item.identifier));
+    }
+
     let p = PROVIDERS.get().unwrap().get(&item.provider).unwrap();
 
     if let Some(text) = b.object::<Label>("ItemText") {
@@ -114,4 +123,31 @@ pub fn create_drag_source(text: &str) -> DragSource {
     drag_source.connect_drag_begin(|_, _| with_window(|w| w.window.set_visible(false)));
     drag_source.connect_drag_end(|_, _, _| with_window(|w| quit(&w.app, false)));
     drag_source
+}
+
+fn create_pin_drag_source(identifier: &str) -> DragSource {
+    let identifier = identifier.to_string();
+    let drag_source = DragSource::new();
+    drag_source.set_actions(gdk::DragAction::MOVE);
+    drag_source
+        .connect_prepare(move |_, _, _| Some(ContentProvider::for_value(&identifier.to_value())));
+    drag_source
+}
+
+fn create_pin_drop_target(target_id: &str) -> DropTarget {
+    let target_id = target_id.to_string();
+    let drop_target = DropTarget::new(glib::Type::STRING, gdk::DragAction::MOVE);
+    drop_target.connect_drop(move |_, value, _, _| {
+        let Ok(source_id) = value.get::<String>() else {
+            return false;
+        };
+
+        if source_id == target_id {
+            return false;
+        }
+
+        crate::data::reorder_pinned(&source_id, &target_id);
+        true
+    });
+    drop_target
 }
